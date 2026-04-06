@@ -7,6 +7,8 @@ and renders a steering wheel that follows the accelerometer.
 
 import sys
 import math
+import time
+import statistics
 import serial
 import serial.tools.list_ports
 import pygame
@@ -14,7 +16,7 @@ import pygame
 # ── Settings ─────────────────────────────────────────────────────────
 SERIAL_PORT = "/dev/cu.usbserial-1410"   # change if needed
 BAUD_RATE = 115200
-WIN_W, WIN_H = 800, 600
+WIN_W, WIN_H = 1200, 600
 
 # Colours
 BG       = (30, 30, 30)
@@ -25,12 +27,21 @@ TEXT_C    = (220, 220, 220)
 DIR_LEFT = (255, 100, 100)
 DIR_RIGHT= (100, 200, 255)
 DIR_CTR  = (100, 255, 100)
+CHART_LINE = (0, 200, 255)
+CHART_GRID = (60, 60, 60)
+CHART_BG   = (20, 20, 20)
+BTN_C      = (0, 180, 100)
+BTN_STOP_C = (200, 60, 60)
+BTN_TEXT_C = (255, 255, 255)
 
 # How much the wheel visually rotates per unit of deviation
 # MPU6050 ±2g range → max ~16384 per g.  Typical steering micro-
 # movements are a few hundred units; map ±2000 → ±45°.
 MAX_DEV  = 2000.0
 MAX_ANGLE= 45.0   # degrees
+
+# MPU6050 at ±2g range: 16384 LSB = 1g → 1 LSB ≈ 0.061 mg
+LSB_TO_MG = 1000.0 / 16384.0
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -108,10 +119,26 @@ def main():
 
     # State
     angle = 0.0
+    ax = ay = az = 0
+    ax_mg = ay_mg = az_mg = 0.0
+    direction = "CENTER"
     deviation = 0
     score = 0
-    direction = "CENTER"
-    ax = ay = az = 0
+    score_buffer = []
+
+    # Rolling window for standard deviation (last 10 seconds at ~10 Hz)
+    WINDOW_SIZE = 100
+    ax_window = []           # raw AX readings in mg
+
+    # Chart state
+    chart_data = []          # list of σ values (one per chart interval)
+    last_chart_time = time.time()
+    CHART_INTERVAL = 0.2     # seconds between chart updates
+    MAX_CHART_POINTS = 300   # show up to 60 seconds at 0.2s intervals
+    current_sigma = 0.0      # current rolling std dev in mg
+
+    recording = False
+    btn_rect = pygame.Rect(340, 520, 140, 45)
 
     running = True
     while running:
@@ -120,6 +147,15 @@ def main():
                 running = False
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                 running = False
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if btn_rect.collidepoint(event.pos):
+                    recording = not recording
+                    if recording:
+                        # Reset everything when starting
+                        chart_data.clear()
+                        ax_window.clear()
+                        current_sigma = 0.0
+                        last_chart_time = time.time()
 
         # Read all available serial lines, keep the latest
         while ser.in_waiting:
@@ -127,27 +163,59 @@ def main():
                 line = ser.readline().decode("utf-8", errors="ignore").strip()
                 if "," in line:
                     parts = line.split(",")
-                    if len(parts) >= 6:
+                    if len(parts) >= 3:
                         ax = int(parts[0])
                         ay = int(parts[1])
                         az = int(parts[2])
-                        deviation = int(parts[3])
-                        score = int(parts[4])
-                        direction = parts[5].strip()
+                        ax_mg = ax * LSB_TO_MG
+                        ay_mg = ay * LSB_TO_MG
+                        az_mg = az * LSB_TO_MG
+                        if recording:
+                            ax_window.append(ax_mg)
+                            if len(ax_window) > WINDOW_SIZE:
+                                ax_window.pop(0)
             except (ValueError, IndexError):
                 pass
 
-        # Update angle smoothly
-        target = map_deviation_to_angle(deviation)
-        angle += (target - angle) * 0.3  # smooth interpolation
+        if recording:
+            # Calculate rolling standard deviation
+            if len(ax_window) >= 2:
+                current_sigma = statistics.stdev(ax_window)
+            else:
+                current_sigma = 0.0
+
+            # Push σ to chart at CHART_INTERVAL
+            now = time.time()
+            if now - last_chart_time >= CHART_INTERVAL:
+                chart_data.append(current_sigma)
+                if len(chart_data) > MAX_CHART_POINTS:
+                    chart_data.pop(0)
+                last_chart_time = now
+
+            # Derive steering angle from deviation of latest reading vs rolling mean
+            if len(ax_window) >= 2:
+                mean_ax = statistics.mean(ax_window)
+                deviation_mg = ax_mg - mean_ax
+            else:
+                deviation_mg = 0.0
+            target = map_deviation_to_angle(deviation_mg / LSB_TO_MG)
+            angle += (target - angle) * 0.3  # smooth interpolation
+
+            # Determine direction
+            if deviation_mg > 200 * LSB_TO_MG:
+                direction = "RIGHT"
+            elif deviation_mg < -200 * LSB_TO_MG:
+                direction = "LEFT"
+            else:
+                direction = "CENTER"
 
         # ── Draw ─────────────────────────────────────────────────────
         screen.fill(BG)
 
-        # Steering wheel
-        wheel_cx = WIN_W // 2
+        # Steering wheel (left half, offset right to avoid HUD overlap)
+        wheel_cx = 370
         wheel_cy = WIN_H // 2 + 20
-        wheel_r  = 180
+        wheel_r  = 150
         draw_steering_wheel(screen, wheel_cx, wheel_cy, wheel_r, angle)
 
         # Direction colour
@@ -161,23 +229,74 @@ def main():
         # HUD text
         y = 15
         for label, val in [("Direction", direction),
-                           ("Deviation", str(deviation)),
-                           ("Score", str(score)),
-                           ("AX", str(ax)),
-                           ("AY", str(ay)),
-                           ("AZ", str(az))]:
+                           ("Sigma", f"{current_sigma:.1f} mg"),
+                           ("AX", f"{ax_mg:.1f} mg"),
+                           ("AY", f"{ay_mg:.1f} mg"),
+                           ("AZ", f"{az_mg:.1f} mg")]:
             txt = font.render(f"{label}: {val}", True, TEXT_C)
             screen.blit(txt, (20, y))
             y += 28
 
         # Big direction label
         dir_txt = font_big.render(direction, True, dir_col)
-        dx = WIN_W - dir_txt.get_width() - 30
-        screen.blit(dir_txt, (dx, 20))
+        dx = 20
+        screen.blit(dir_txt, (dx, y + 10))
 
         # Angle indicator
         ang_txt = font.render(f"Angle: {angle:+.1f}°", True, TEXT_C)
-        screen.blit(ang_txt, (WIN_W - ang_txt.get_width() - 30, 60))
+        screen.blit(ang_txt, (20, y))
+
+        # ── Line Chart (right side) ─────────────────────────────────
+        chart_x = 620
+        chart_y = 40
+        chart_w = 550
+        chart_h = 520
+
+        # Chart background
+        pygame.draw.rect(screen, CHART_BG, (chart_x, chart_y, chart_w, chart_h))
+        pygame.draw.rect(screen, CHART_GRID, (chart_x, chart_y, chart_w, chart_h), 1)
+
+        # Chart title
+        title_txt = font.render("Micro-Movement (avg mg/sec)", True, TEXT_C)
+        screen.blit(title_txt, (chart_x + 10, chart_y - 30))
+
+        # Horizontal grid lines + Y-axis labels
+        y_max = 50
+        for i in range(5):
+            gy = chart_y + int(chart_h * i / 4)
+            pygame.draw.line(screen, CHART_GRID, (chart_x, gy), (chart_x + chart_w, gy), 1)
+            val = int(y_max * (1 - i / 4))
+            lbl = font.render(f"{val} mg", True, (120, 120, 120))
+            screen.blit(lbl, (chart_x - lbl.get_width() - 5, gy - 10))
+
+        # Draw the line if we have at least 2 data points
+        if len(chart_data) >= 2:
+            n = len(chart_data)
+            x_step = chart_w / max(n - 1, 1)
+            pts = []
+            for i, val in enumerate(chart_data):
+                px = chart_x + int(i * x_step)
+                py = chart_y + chart_h - int((val / y_max) * chart_h)
+                py = max(chart_y, min(chart_y + chart_h, py))
+                pts.append((px, py))
+            pygame.draw.lines(screen, CHART_LINE, False, pts, 2)
+
+            # Draw dots on each data point
+            for pt in pts:
+                pygame.draw.circle(screen, CHART_LINE, pt, 3)
+
+        # X-axis time label
+        elapsed = len(chart_data) * CHART_INTERVAL
+        time_txt = font.render(f"Time: {elapsed:.1f}s", True, (120, 120, 120))
+        screen.blit(time_txt, (chart_x + chart_w - time_txt.get_width() - 5, chart_y + chart_h + 5))
+
+        # ── Start / Stop button ──────────────────────────────────────
+        btn_color = BTN_STOP_C if recording else BTN_C
+        pygame.draw.rect(screen, btn_color, btn_rect, border_radius=8)
+        btn_label = "Stop" if recording else "Start"
+        btn_txt = font_big.render(btn_label, True, BTN_TEXT_C)
+        screen.blit(btn_txt, (btn_rect.centerx - btn_txt.get_width() // 2,
+                              btn_rect.centery - btn_txt.get_height() // 2))
 
         pygame.display.flip()
         clock.tick(60)
