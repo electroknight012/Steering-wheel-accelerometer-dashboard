@@ -37,13 +37,13 @@ BTN_STOP_C = (200, 60, 60)
 BTN_TEXT_C = (255, 255, 255)
 
 # Threshold for the chart line (in mg). Line turns red above this.
-THRESHOLD_MG = 25.0
+THRESHOLD_MG = 50.0
 
 # How much the wheel visually rotates per unit of deviation
 # MPU6050 ±2g range → max ~16384 per g.  Typical steering micro-
-# movements are a few hundred units; map ±2000 → ±45°.
-MAX_DEV  = 2000.0
-MAX_ANGLE= 45.0   # degrees
+# movements are a few hundred units; map ±8000 → ±180° (full 360° range).
+MAX_DEV  = 8000.0
+MAX_ANGLE= 180.0   # degrees (full rotation)
 
 # MPU6050 at ±2g range: 16384 LSB = 1g → 1 LSB ≈ 0.061 mg
 LSB_TO_MG = 1000.0 / 16384.0
@@ -131,9 +131,10 @@ def main():
     score = 0
     score_buffer = []
 
-    # Rolling window for standard deviation (last 10 seconds at ~10 Hz)
+    # Rolling window for jitter detection (consecutive differences)
     WINDOW_SIZE = 100
     ax_window = []           # raw AX readings in mg
+    ax_deltas = []           # consecutive differences (high-pass filtered)
 
     # Chart state
     chart_data = []          # list of σ values (one per chart interval)
@@ -159,6 +160,7 @@ def main():
                         # Reset everything when starting
                         chart_data.clear()
                         ax_window.clear()
+                        ax_deltas.clear()
                         current_sigma = 0.0
                         last_chart_time = time.time()
 
@@ -176,6 +178,11 @@ def main():
                         ay_mg = ay * LSB_TO_MG
                         az_mg = az * LSB_TO_MG
                         if recording:
+                            # Track consecutive differences to isolate jitter
+                            if ax_window:
+                                ax_deltas.append(abs(ax_mg - ax_window[-1]))
+                                if len(ax_deltas) > WINDOW_SIZE:
+                                    ax_deltas.pop(0)
                             ax_window.append(ax_mg)
                             if len(ax_window) > WINDOW_SIZE:
                                 ax_window.pop(0)
@@ -183,9 +190,10 @@ def main():
                 pass
 
         if recording:
-            # Calculate rolling standard deviation
-            if len(ax_window) >= 2:
-                current_sigma = statistics.stdev(ax_window)
+            # Calculate jitter: stdev of consecutive differences
+            # This ignores smooth turns and only detects rapid oscillations
+            if len(ax_deltas) >= 2:
+                current_sigma = statistics.stdev(ax_deltas)
             else:
                 current_sigma = 0.0
 
@@ -265,13 +273,19 @@ def main():
         title_txt = font.render("Micro-Movement (avg mg/sec)", True, TEXT_C)
         screen.blit(title_txt, (chart_x + 10, chart_y - 30))
 
+        # Dynamic Y-axis: scale to fit the data with some headroom
+        if chart_data:
+            data_max = max(max(chart_data), THRESHOLD_MG)
+            y_max = max(10, math.ceil(data_max * 1.3 / 10) * 10)  # round up to nearest 10 with 30% headroom
+        else:
+            y_max = max(10, math.ceil(THRESHOLD_MG * 1.3 / 10) * 10)
+
         # Horizontal grid lines + Y-axis labels
-        y_max = 50
         for i in range(5):
             gy = chart_y + int(chart_h * i / 4)
             pygame.draw.line(screen, CHART_GRID, (chart_x, gy), (chart_x + chart_w, gy), 1)
-            val = int(y_max * (1 - i / 4))
-            lbl = font.render(f"{val} mg", True, (120, 120, 120))
+            val = y_max * (1 - i / 4)
+            lbl = font.render(f"{val:.0f} mg", True, (120, 120, 120))
             screen.blit(lbl, (chart_x - lbl.get_width() - 5, gy - 10))
 
         # Threshold line
