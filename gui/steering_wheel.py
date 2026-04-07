@@ -30,9 +30,14 @@ DIR_CTR  = (100, 255, 100)
 CHART_LINE = (0, 200, 255)
 CHART_GRID = (60, 60, 60)
 CHART_BG   = (20, 20, 20)
+CHART_WARN = (255, 60, 60)
+THRESHOLD_C= (255, 255, 0)
 BTN_C      = (0, 180, 100)
 BTN_STOP_C = (200, 60, 60)
 BTN_TEXT_C = (255, 255, 255)
+
+# Threshold for the chart line (in mg). Line turns red above this.
+THRESHOLD_MG = 25.0
 
 # How much the wheel visually rotates per unit of deviation
 # MPU6050 ±2g range → max ~16384 per g.  Typical steering micro-
@@ -269,6 +274,13 @@ def main():
             lbl = font.render(f"{val} mg", True, (120, 120, 120))
             screen.blit(lbl, (chart_x - lbl.get_width() - 5, gy - 10))
 
+        # Threshold line
+        thresh_py = chart_y + chart_h - int((THRESHOLD_MG / y_max) * chart_h)
+        thresh_py = max(chart_y, min(chart_y + chart_h, thresh_py))
+        pygame.draw.line(screen, THRESHOLD_C, (chart_x, thresh_py), (chart_x + chart_w, thresh_py), 2)
+        thresh_lbl = font.render(f"Threshold: {THRESHOLD_MG:.0f} mg", True, THRESHOLD_C)
+        screen.blit(thresh_lbl, (chart_x + 5, thresh_py - 22))
+
         # Draw the line if we have at least 2 data points
         if len(chart_data) >= 2:
             n = len(chart_data)
@@ -279,11 +291,17 @@ def main():
                 py = chart_y + chart_h - int((val / y_max) * chart_h)
                 py = max(chart_y, min(chart_y + chart_h, py))
                 pts.append((px, py))
-            pygame.draw.lines(screen, CHART_LINE, False, pts, 2)
+
+            # Draw segments: red when above threshold, normal when below
+            for i in range(len(pts) - 1):
+                above = chart_data[i] > THRESHOLD_MG or chart_data[i + 1] > THRESHOLD_MG
+                color = CHART_WARN if above else CHART_LINE
+                pygame.draw.line(screen, color, pts[i], pts[i + 1], 2)
 
             # Draw dots on each data point
-            for pt in pts:
-                pygame.draw.circle(screen, CHART_LINE, pt, 3)
+            for i, pt in enumerate(pts):
+                color = CHART_WARN if chart_data[i] > THRESHOLD_MG else CHART_LINE
+                pygame.draw.circle(screen, color, pt, 3)
 
         # X-axis time label
         elapsed = len(chart_data) * CHART_INTERVAL
